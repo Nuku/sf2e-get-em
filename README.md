@@ -25,7 +25,7 @@ For manual installation, download the named module ZIP from the [latest release]
 
 Foundry applies **Effect: Get ’Em!** to the envoy and allies with scene tokens within 60 feet of the envoy. Each copy marks the selected enemy and records the initiating envoy as its source. The SF2e effect uses that source for damage scaling and expires at the start of the envoy’s next turn. Set the actors’ alliances in SF2e so the module can identify allies and enemies.
 
-The module starts from the **Use** button on the actor sheet, including the replacement button from PF2e Toolbelt. Foundry confirms how many allies received the effect.
+The module starts from the **Use** button on the actor sheet, including the replacement button from PF2e Toolbelt. If SF2e or another add-on applies the envoy's self-effect directly, the module also uses that effect's enemy mark and Lead by Example choice to apply the ally copies. Foundry confirms how many allies received the effect.
 
 For **Lead by Example**, roll the envoy’s Strike normally, then turn off the effect’s initial Strike toggle to switch to the subsequent-Strike bonus.
 

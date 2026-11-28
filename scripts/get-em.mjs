@@ -23,10 +23,23 @@ Hooks.once("init", () => {
     };
     Hooks.once("ready", () => debug("ready", runtimeInfo()));
 
-    CONFIG.queries[APPLY_QUERY] = async ({ messageId }, { user }) => {
+    CONFIG.queries[APPLY_QUERY] = async ({ messageId, native }, { user }) => {
+        if (!game.user.isGM || !user) throw new Error("Get 'Em! request could not be verified.");
+        if (native) {
+            const { sceneId, originId, effectId } = native;
+            if (!canvas.ready || canvas.scene?.id !== sceneId ||
+                typeof originId !== "string" || typeof effectId !== "string") {
+                throw new Error("Get 'Em! native effect request could not be verified.");
+            }
+            const origin = canvas.tokens.get(originId);
+            const effect = origin?.actor?.items.get(effectId);
+            debug("GM native effect request received", { effectId, effectAvailable: !!effect });
+            const context = resolveNativeEffect(effect, user, origin);
+            return applyOnce(`native-${effectId}`, context);
+        }
         const message = typeof messageId === "string" ? game.messages.get(messageId) : null;
         debug("GM request received", { messageId, messageAvailable: !!message, senderAvailable: !!user });
-        if (!game.user.isGM || !message || !user) throw new Error("Get 'Em! request could not be verified.");
+        if (!message) throw new Error("Get 'Em! request could not be verified.");
         return apply(message, user);
     };
 
@@ -37,21 +50,27 @@ Hooks.once("init", () => {
         if (!fromSheet) void use(message);
     });
 
-    Hooks.on("createItem", (item) => {
-        if (!isDebugEnabled() || item.type !== "effect") return;
+    Hooks.on("createItem", (item, _options, userId) => {
+        if (!isGetEmEffect(item)) return;
         const messageId = item.getFlag(MODULE_ID, "messageId");
-        if (!messageId && item.sourceId !== EFFECT_UUID && item.slug !== "effect-get-em") return;
+        const nativeEffectId = item.getFlag(MODULE_ID, "nativeEffectId");
         const mark = item.system.rules.find((rule) => rule.key === "TokenMark");
         const choice = item.system.rules.find((rule) => rule.key === "ChoiceSet");
         debug("Get 'Em! effect observed", {
             messageId: messageId ?? null,
+            nativeEffectId,
             actorUuid: item.actor?.uuid,
             origin: item.system.context?.origin?.actor,
+            originItem: item.system.context?.origin?.item,
             target: mark?.uuid,
             markIgnored: mark?.ignored ?? false,
             selection: choice?.selection,
             expired: item.isExpired,
         });
+        if (!messageId && !nativeEffectId && userId === game.user.id &&
+            item.actor && item.system.context?.origin?.actor === item.actor.uuid) {
+            void spreadNativeEffect(item);
+        }
     });
 
     // Capture the sheet's Use click before either SF2e or Toolbelt handles it.
@@ -114,6 +133,10 @@ function getAction(message) {
 
 function isGetEm(item) {
     return item?.actor && item.slug === "get-em" && item.system.selfEffect?.uuid === EFFECT_UUID;
+}
+
+function isGetEmEffect(item) {
+    return item?.type === "effect" && (item.sourceId === EFFECT_UUID || item.slug === "effect-get-em");
 }
 
 function onUseClick(event) {
@@ -214,30 +237,51 @@ async function use(message) {
         }
 
         const context = resolveUse(message, game.user);
-        let allyCount;
-        if (context.recipients.every((actor) => actor.isOwner)) {
-            debug("Applying as initiating user", { messageId: message.id });
-            allyCount = await apply(message, game.user);
-        } else {
-            const activeGMs = game.users.filter((user) => user.active && user.isGM);
-            const gm = activeGMs.find((user) => user.viewedScene === plan.sceneId);
-            debug("GM handoff", { messageId: message.id, activeGMs: activeGMs.length, sameSceneGM: !!gm });
-            if (!gm) throw new Error("Get 'Em! needs a GM viewing this scene to apply effects to allies you don't own.");
-            allyCount = await gm.query(APPLY_QUERY, { messageId: message.id });
-        }
+        const allyCount = await deliver(message.id, context, { messageId: message.id });
         await message.setFlag(MODULE_ID, "applied", true);
         debug("Application completed", { messageId: message.id, allyCount });
-        if (allyCount === 0) {
-            ui.notifications.info("Get 'Em! applied to the envoy. No allied tokens with a matching SF2e alliance were within 60 feet.");
-        } else if (allyCount > 0) {
-            ui.notifications.info(`Get 'Em! applied to the envoy and ${allyCount} ${allyCount === 1 ? "ally" : "allies"}.`);
-        }
+        notifyApplied(allyCount);
     } catch (error) {
         debug("Application failed", { messageId: message.id, reason: error.message });
         ui.notifications.warn(error.message);
         console.warn(MODULE_ID, error);
     } finally {
         choosing.delete(message.id);
+    }
+}
+
+async function spreadNativeEffect(effect) {
+    try {
+        const context = resolveNativeEffect(effect, game.user);
+        const native = { sceneId: canvas.scene.id, originId: context.origin.id, effectId: effect.id };
+        debug("Using existing native Get 'Em! effect", native);
+        const allyCount = await deliver(`native-${effect.id}`, context, { native });
+        debug("Native application completed", { effectId: effect.id, allyCount });
+        notifyApplied(allyCount);
+    } catch (error) {
+        debug("Native application failed", { effectId: effect.id, reason: error.message });
+        ui.notifications.warn(error.message);
+        console.warn(MODULE_ID, error);
+    }
+}
+
+async function deliver(applicationId, context, request) {
+    if (context.recipients.every((actor) => actor.isOwner)) {
+        debug("Applying as initiating user", { applicationId });
+        return applyOnce(applicationId, context);
+    }
+    const activeGMs = game.users.filter((user) => user.active && user.isGM);
+    const gm = activeGMs.find((user) => user.viewedScene === context.origin.document.parent.id);
+    debug("GM handoff", { applicationId, activeGMs: activeGMs.length, sameSceneGM: !!gm });
+    if (!gm) throw new Error("Get 'Em! needs a GM viewing this scene to apply effects to allies you don't own.");
+    return gm.query(APPLY_QUERY, request);
+}
+
+function notifyApplied(allyCount) {
+    if (allyCount === 0) {
+        ui.notifications.info("Get 'Em! applied to the envoy. No allied tokens with a matching SF2e alliance were within 60 feet.");
+    } else if (allyCount > 0) {
+        ui.notifications.info(`Get 'Em! applied to the envoy and ${allyCount} ${allyCount === 1 ? "ally" : "allies"}.`);
     }
 }
 
@@ -266,7 +310,40 @@ function resolveUse(message, user) {
     const origin = canvas.tokens.get(plan.originId);
     const target = canvas.tokens.get(plan.targetId);
     validateTokens(action, origin, target, user);
+    const recipients = findRecipients(origin, target, user, message.id);
+    return { action, origin, target, lead: plan.lead, recipients };
+}
 
+function resolveNativeEffect(effect, user, requestedOrigin) {
+    if (!isGetEmEffect(effect) || effect.isExpired || effect.getFlag(MODULE_ID, "messageId") || !canvas.ready) {
+        throw new Error("Get 'Em! could not find an active native effect on the current scene.");
+    }
+    const actor = effect.actor;
+    const source = effect.system.context?.origin;
+    if (!actor || source?.actor !== actor.uuid || !actor.testUserPermission(user, "OWNER")) {
+        throw new Error("Get 'Em! could not verify who started the native effect.");
+    }
+    const action = actor.items.find((item) => isGetEm(item) && item.uuid === source.item) ?? actor.items.find(isGetEm);
+    if (!action) throw new Error("Get 'Em! could not find the action that started the native effect.");
+
+    const tokens = canvas.tokens.placeables;
+    const origin = (source.token && tokens.find((token) => token.document.uuid === source.token)) ??
+        actor.token?.object ?? requestedOrigin ?? tokens.find((token) => token.actor?.uuid === actor.uuid);
+    if (requestedOrigin && origin !== requestedOrigin) {
+        throw new Error("Get 'Em! could not verify the envoy's token for the native effect.");
+    }
+    const mark = effect.system.rules.find((rule) => rule.key === "TokenMark");
+    const choice = effect.system.rules.find((rule) => rule.key === "ChoiceSet");
+    const target = tokens.find((token) => token.document.uuid === mark?.uuid);
+    validateTokens(action, origin, target, user);
+    if (mark?.ignored || !["lead-by-example", "not-lead-by-example"].includes(choice?.selection)) {
+        throw new Error("Get 'Em! could not read the target and Lead by Example choice from the native effect.");
+    }
+    const recipients = findRecipients(origin, target, user, `native-${effect.id}`);
+    return { action, origin, target, lead: choice.selection === "lead-by-example", recipients, nativeEffect: effect };
+}
+
+function findRecipients(origin, target, user, applicationId) {
     const recipients = new Map([[origin.actor.uuid, origin.actor]]);
     const audit = isDebugEnabled() ? [] : null;
     for (const token of canvas.tokens.placeables) {
@@ -288,8 +365,8 @@ function resolveUse(message, user) {
         });
     }
     if (audit) debug("Ally scan", {
-        messageId: message.id,
-        sceneId: plan.sceneId,
+        applicationId,
+        sceneId: canvas.scene.id,
         sceneTokenCount: canvas.scene.tokens.size,
         originId: origin.id,
         originAlliance: origin.actor.alliance,
@@ -297,27 +374,33 @@ function resolveUse(message, user) {
         allyCount: recipients.size - 1,
         tokens: audit,
     });
-    return { action, origin, target, lead: plan.lead, recipients: [...recipients.values()] };
+    return [...recipients.values()];
 }
 
 function apply(message, user) {
     // Verify the caller even when there is already a request in flight.
     const context = resolveUse(message, user);
     if (message.getFlag(MODULE_ID, "applied")) return;
-    const pending = applying.get(message.id);
+    return applyOnce(message.id, context);
+}
+
+function applyOnce(applicationId, context) {
+    const pending = applying.get(applicationId);
     if (pending) return pending;
-    const operation = createCopies(message.id, context).finally(() => applying.delete(message.id));
-    applying.set(message.id, operation);
+    const operation = createCopies(applicationId, context).finally(() => applying.delete(applicationId));
+    applying.set(applicationId, operation);
     return operation;
 }
 
-async function createCopies(messageId, { action, origin, target, lead, recipients }) {
+async function createCopies(applicationId, { action, origin, target, lead, recipients, nativeEffect }) {
     const template = await fromUuid(EFFECT_UUID);
     if (template?.type !== "effect") throw new Error("SF2e's Get 'Em! effect could not be found.");
     const source = template.toObject();
     delete source._id;
     source._stats = { compendiumSource: EFFECT_UUID };
-    (source.flags ??= {})[MODULE_ID] = { messageId };
+    const tag = nativeEffect ? "nativeEffectId" : "messageId";
+    const tagValue = nativeEffect?.id ?? applicationId;
+    (source.flags ??= {})[MODULE_ID] = { [tag]: tagValue };
     source.system.context = {
         origin: {
             actor: origin.actor.uuid,
@@ -328,16 +411,25 @@ async function createCopies(messageId, { action, origin, target, lead, recipient
         target: { actor: target.actor.uuid, token: target.document.uuid },
         roll: null,
     };
-    prepareRules(source.system.rules, messageId, target.document.uuid, lead);
+    prepareRules(source.system.rules, applicationId, target.document.uuid, lead);
 
     const results = await Promise.allSettled(recipients.map(async (actor) => {
-        if (actor.itemTypes.effect.some((effect) => effect.getFlag(MODULE_ID, "messageId") === messageId)) return "already applied";
+        if (actor.itemTypes.effect.some((effect) => effect.getFlag(MODULE_ID, tag) === tagValue)) return "already applied";
+        if (nativeEffect && actor.uuid === origin.actor.uuid) {
+            const updated = await nativeEffect.update({
+                [`flags.${MODULE_ID}.${tag}`]: tagValue,
+                "system.context": source.system.context,
+                "system.rules": source.system.rules,
+            });
+            if (!updated) throw new Error("The envoy's native effect could not be updated.");
+            return "reused native effect";
+        }
         const [effect] = await actor.createEmbeddedDocuments("Item", [foundry.utils.deepClone(source)]);
         if (!effect) throw new Error("The effect was not created.");
         return "created";
     }));
     if (isDebugEnabled()) debug("Effect delivery results", {
-        messageId,
+        applicationId,
         recipients: results.map((result, index) => ({
             actorUuid: recipients[index].uuid,
             result: result.status === "fulfilled" ? result.value : result.reason?.message ?? String(result.reason),
@@ -346,7 +438,8 @@ async function createCopies(messageId, { action, origin, target, lead, recipient
     const failed = results.filter((result) => result.status === "rejected");
     if (failed.length) {
         console.warn(MODULE_ID, failed);
-        throw new Error(`Get 'Em! could not be applied to ${failed.length} recipient(s). Use Apply Effect to retry.`);
+        const retry = nativeEffect ? "" : " Use Apply Effect to retry.";
+        throw new Error(`Get 'Em! could not be applied to ${failed.length} recipient(s).${retry}`);
     }
     return recipients.length - 1;
 }

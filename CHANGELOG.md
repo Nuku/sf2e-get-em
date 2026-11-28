@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.4
+
+- Apply the ally copies when Foundry creates the envoy's native effect directly. Reuse its target and Lead by Example choice.
+
 ## 0.1.3
 
 - Add opt-in debug logging for action detection, ally eligibility, GM handoff, and effect creation.
