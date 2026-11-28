@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2
+
+- Start automation from Get ’Em!’s sheet button before SF2e or PF2e Toolbelt can apply an envoy-only effect.
+- Confirm how many allies received the effect.
+
 ## 0.1.1
 
 - Apply the effect to nearby allies when using PF2e Toolbelt’s Get ’Em! button.

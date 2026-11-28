@@ -2,6 +2,7 @@ const MODULE_ID = "sf2e-get-em";
 const EFFECT_UUID = "Compendium.sf2e.feat-effects.Item.ey2zSEnprAGgvrij";
 const APPLY_QUERY = `${MODULE_ID}.apply`;
 const RANGE = 60;
+const usingActions = new Set();
 const choosing = new Set();
 const applying = new Map();
 
@@ -14,12 +15,13 @@ Hooks.once("init", () => {
     };
 
     Hooks.on("createChatMessage", (message, _options, userId) => {
-        if (userId === game.user.id && getAction(message)) void use(message);
+        if (userId === game.user.id && !message.getFlag(MODULE_ID, "actionUuid") && getAction(message)) {
+            void use(message);
+        }
     });
 
-    for (const hook of ["renderCharacterSheetPF2e", "renderNPCSheetPF2e"]) {
-        Hooks.on(hook, listenForToolbeltUse);
-    }
+    // Capture the sheet's Use click before either SF2e or Toolbelt handles it.
+    document.addEventListener("click", onUseClick, { capture: true });
 
     Hooks.on("renderChatMessageHTML", (message, html) => {
         if (!getAction(message)) return;
@@ -28,7 +30,7 @@ Hooks.once("init", () => {
             button?.remove();
             return;
         }
-        if (!button && message.getFlag(MODULE_ID, "toolbeltUse")) {
+        if (!button && message.getFlag(MODULE_ID, "actionUuid")) {
             const content = html.querySelector(".message-content");
             if (!content) return;
             button = document.createElement("button");
@@ -46,43 +48,81 @@ Hooks.once("init", () => {
 });
 
 function getAction(message) {
-    if (message.flags.sf2e?.context?.type !== "self-effect") return null;
-    const item = message.item;
-    return isGetEm(item) ? item : null;
+    const uuid = message.getFlag(MODULE_ID, "actionUuid");
+    const action = typeof uuid === "string"
+        ? fromUuidSync(uuid)
+        : message.flags.sf2e?.context?.type === "self-effect" ? message.item : null;
+    return isGetEm(action) ? action : null;
 }
 
 function isGetEm(item) {
-    return item?.slug === "get-em" && item.system.selfEffect?.uuid === EFFECT_UUID;
+    return item?.actor && item.slug === "get-em" && item.system.selfEffect?.uuid === EFFECT_UUID;
 }
 
-function listenForToolbeltUse(sheet, html) {
-    if (!game.modules.get("pf2e-toolbelt")?.active) return;
-    const root = html instanceof HTMLElement ? html : html[0];
-    // Toolbelt replaces the native button asynchronously. Delegate from the sheet so the
-    // listener catches the replacement and runs before its direct click handler.
-    root?.addEventListener("click", (event) => {
-        const button = event.target.closest?.("button.use-action");
-        const row = button?.closest(".action[data-item-id]");
-        const item = row && sheet.actor.items.get(row.dataset.itemId);
-        if (!isGetEm(item) || !item.actor.isOwner) return;
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        void postToolbeltUse(item, event);
-    }, { capture: true });
+function onUseClick(event) {
+    const button = event.target?.closest?.("button[data-action=use-action], button.use-action");
+    const row = button?.closest("[data-item-id]");
+    if (!row) return;
+    const appId = row.closest("[data-appid]")?.dataset.appid;
+    const item = row.dataset.uuid
+        ? fromUuidSync(row.dataset.uuid)
+        : ui.windows?.[appId]?.actor?.items.get(row.dataset.itemId);
+    if (!isGetEm(item) || !item.actor.isOwner) return;
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    void useFromSheet(item, event);
 }
 
-async function postToolbeltUse(item, event) {
+async function useFromSheet(item, event) {
+    if (usingActions.has(item.uuid)) return;
+    usingActions.add(item.uuid);
     try {
+        const plan = await choosePlan(item);
+        if (!plan) return;
         const draft = await item.toMessage(event, { create: false, actualUse: true });
-        if (!draft) return;
+        if (!draft) throw new Error("Get 'Em! could not create its chat card.");
         const data = draft.toObject();
-        data.flags.sf2e.context = { type: "self-effect", item: item.id };
-        data.flags[MODULE_ID] = { toolbeltUse: true };
-        await draft.constructor.create(data, { renderSheet: false });
+        (data.flags ??= {})[MODULE_ID] = { actionUuid: item.uuid, plan };
+        const message = await draft.constructor.create(data, { renderSheet: false });
+        if (!message) throw new Error("Get 'Em! could not create its chat card.");
+        await use(message);
     } catch (error) {
         ui.notifications.warn(error.message);
         console.warn(MODULE_ID, error);
+    } finally {
+        usingActions.delete(item.uuid);
     }
+}
+
+async function choosePlan(action, speakerToken) {
+    if (game.user.targets.size !== 1) {
+        throw new Error("Get 'Em! requires exactly one targeted enemy.");
+    }
+    const [target] = game.user.targets;
+    const scene = canvas.scene;
+    if (!canvas.ready || !scene) throw new Error("Open the envoy's scene to use Get 'Em!.");
+    const actor = action.actor;
+    const candidates = [
+        ...canvas.tokens.controlled,
+        speakerToken,
+        actor.token?.object,
+        ...canvas.tokens.placeables,
+    ];
+    const origin = candidates.find((token) => token?.actor?.uuid === actor.uuid && token.document.parent === scene);
+    validateTokens(action, origin, target, game.user);
+
+    const choice = await foundry.applications.api.DialogV2.wait({
+        window: { title: "Get 'Em!" },
+        content: "<p>Use Lead by Example?</p>",
+        buttons: [
+            { action: "one", label: "Get 'Em! (1 action)", default: true },
+            { action: "two", label: "Lead by Example (2 actions)" },
+        ],
+        rejectClose: false,
+    });
+    if (choice !== "one" && choice !== "two") return null;
+    return { sceneId: scene.id, originId: origin.id, targetId: target.id, lead: choice === "two" };
 }
 
 async function use(message) {
@@ -91,34 +131,8 @@ async function use(message) {
     try {
         let plan = message.getFlag(MODULE_ID, "plan");
         if (!plan) {
-            if (game.user.targets.size !== 1) {
-                throw new Error("Get 'Em! requires exactly one targeted enemy.");
-            }
-            const [target] = game.user.targets;
-            const action = getAction(message);
-            const scene = canvas.scene;
-            const controlled = canvas.tokens?.controlled.find((token) => token.actor?.uuid === action.actor.uuid);
-            const origin = controlled ?? message.token?.object ??
-                action.actor.getActiveTokens(false, true).find((token) => token.parent === scene)?.object;
-            validateTokens(action, origin, target, game.user);
-
-            const choice = await foundry.applications.api.DialogV2.wait({
-                window: { title: "Get 'Em!" },
-                content: "<p>Use Lead by Example?</p>",
-                buttons: [
-                    { action: "one", label: "Get 'Em! (1 action)", default: true },
-                    { action: "two", label: "Lead by Example (2 actions)" },
-                ],
-                rejectClose: false,
-            });
-            if (choice !== "one" && choice !== "two") return;
-
-            plan = {
-                sceneId: scene.id,
-                originId: origin.id,
-                targetId: target.id,
-                lead: choice === "two",
-            };
+            plan = await choosePlan(getAction(message), message.token?.object);
+            if (!plan) return;
             await message.setFlag(MODULE_ID, "plan", plan);
         }
 
@@ -134,6 +148,8 @@ async function use(message) {
         await message.setFlag(MODULE_ID, "applied", true);
         if (allyCount === 0) {
             ui.notifications.info("Get 'Em! applied to the envoy. No allied tokens with a matching SF2e alliance were within 60 feet.");
+        } else if (allyCount > 0) {
+            ui.notifications.info(`Get 'Em! applied to the envoy and ${allyCount} ${allyCount === 1 ? "ally" : "allies"}.`);
         }
     } catch (error) {
         ui.notifications.warn(error.message);
@@ -144,7 +160,7 @@ async function use(message) {
 }
 
 function validateTokens(action, origin, target, user) {
-    if (!origin?.actor || origin.actor.uuid !== action?.actor.uuid ||
+    if (!origin?.actor || origin.actor.uuid !== action?.actor?.uuid ||
         !origin.actor.testUserPermission(user, "OWNER")) {
         throw new Error("Get 'Em! requires the envoy's token on the current scene.");
     }
