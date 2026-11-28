@@ -1,0 +1,30 @@
+# SF2e Get ’Em!
+
+Automates the envoy’s **Get ’Em!** action in Starfinder Second Edition for Foundry VTT.
+
+## Install
+
+Requires Foundry VTT 14 and the Starfinder Second Edition system (SF2e) 1.7.1 or later.
+
+1. From Foundry’s Setup screen, open **Add-on Modules** and click **Install Module**.
+2. Paste this URL into the **Manifest URL** field and click **Install**.
+
+   ```text
+   https://github.com/Nuku/sf2e-get-em/releases/latest/download/module.json
+   ```
+
+3. Launch your SF2e world and enable **SF2e Get ’Em!** under **Game Settings → Manage Modules**.
+
+For manual installation, download the named module ZIP from the [latest release](https://github.com/Nuku/sf2e-get-em/releases/latest) and extract it into Foundry’s `Data/modules` directory. The manifest should be at `Data/modules/sf2e-get-em/module.json`.
+
+## Use Get ’Em!
+
+1. Target one enemy within 60 feet of the envoy. Foundry warns you if a valid target is missing.
+2. Click **Use** on the envoy’s **Get ’Em!** action.
+3. Choose **Get ’Em! (1 action)** or **Lead by Example (2 actions)**. The choice applies to every copy of the effect.
+
+Foundry applies **Effect: Get ’Em!** to the envoy and allies with scene tokens within 60 feet of the envoy. Each copy marks the selected enemy and records the initiating envoy as its source. The SF2e effect uses that source for damage scaling and expires at the start of the envoy’s next turn. Set the actors’ alliances in SF2e so the module can identify allies and enemies.
+
+For **Lead by Example**, roll the envoy’s Strike normally, then turn off the effect’s initial Strike toggle to switch to the subsequent-Strike bonus.
+
+If a player lacks ownership of any recipient, an active GM must be viewing the same scene. If application fails, click **Apply Effect** on the chat card to retry. The card retains the target and choice after the prompt is answered.

@@ -1,0 +1,199 @@
+const MODULE_ID = "sf2e-get-em";
+const EFFECT_UUID = "Compendium.sf2e.feat-effects.Item.ey2zSEnprAGgvrij";
+const APPLY_QUERY = `${MODULE_ID}.apply`;
+const RANGE = 60;
+const choosing = new Set();
+const applying = new Map();
+
+Hooks.once("init", () => {
+    if (game.system.id !== "sf2e") return;
+    CONFIG.queries[APPLY_QUERY] = async ({ messageId }, { user }) => {
+        const message = typeof messageId === "string" ? game.messages.get(messageId) : null;
+        if (!game.user.isGM || !message || !user) throw new Error("Get 'Em! request could not be verified.");
+        return apply(message, user);
+    };
+
+    Hooks.on("createChatMessage", (message, _options, userId) => {
+        if (userId === game.user.id && getAction(message)) void use(message);
+    });
+
+    Hooks.on("renderChatMessageHTML", (message, html) => {
+        if (!getAction(message)) return;
+        const button = html.querySelector("button[data-action=applyEffect]");
+        if (!button) return;
+        if (message.author?.id !== game.user.id || message.getFlag(MODULE_ID, "applied")) {
+            button.remove();
+            return;
+        }
+        button.addEventListener("click", (event) => {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            void use(message);
+        }, { capture: true });
+    });
+});
+
+function getAction(message) {
+    if (message.flags.sf2e?.context?.type !== "self-effect") return null;
+    const item = message.item;
+    return item?.slug === "get-em" && item.system.selfEffect?.uuid === EFFECT_UUID ? item : null;
+}
+
+async function use(message) {
+    if (choosing.has(message.id) || message.getFlag(MODULE_ID, "applied")) return;
+    choosing.add(message.id);
+    try {
+        let plan = message.getFlag(MODULE_ID, "plan");
+        if (!plan) {
+            if (game.user.targets.size !== 1) {
+                throw new Error("Get 'Em! requires exactly one targeted enemy.");
+            }
+            const [target] = game.user.targets;
+            const action = getAction(message);
+            const scene = canvas.scene;
+            const controlled = canvas.tokens?.controlled.find((token) => token.actor?.uuid === action.actor.uuid);
+            const origin = controlled ?? message.token?.object ??
+                action.actor.getActiveTokens(true, false).find((token) => token.scene === scene)?.object;
+            validateTokens(action, origin, target, game.user);
+
+            const choice = await foundry.applications.api.DialogV2.wait({
+                window: { title: "Get 'Em!" },
+                content: "<p>Use Lead by Example?</p>",
+                buttons: [
+                    { action: "one", label: "Get 'Em! (1 action)", default: true },
+                    { action: "two", label: "Lead by Example (2 actions)" },
+                ],
+                rejectClose: false,
+            });
+            if (choice !== "one" && choice !== "two") return;
+
+            plan = {
+                sceneId: scene.id,
+                originId: origin.id,
+                targetId: target.id,
+                lead: choice === "two",
+            };
+            await message.setFlag(MODULE_ID, "plan", plan);
+        }
+
+        const context = resolveUse(message, game.user);
+        if (context.recipients.every((actor) => actor.isOwner)) {
+            await apply(message, game.user);
+        } else {
+            const gm = game.users.find((user) => user.active && user.isGM && user.viewedScene === plan.sceneId);
+            if (!gm) throw new Error("Get 'Em! needs a GM viewing this scene to apply effects to allies you don't own.");
+            await gm.query(APPLY_QUERY, { messageId: message.id });
+        }
+        await message.setFlag(MODULE_ID, "applied", true);
+    } catch (error) {
+        ui.notifications.warn(error.message);
+        console.warn(MODULE_ID, error);
+    } finally {
+        choosing.delete(message.id);
+    }
+}
+
+function validateTokens(action, origin, target, user) {
+    if (!origin?.actor || origin.actor.uuid !== action?.actor.uuid ||
+        !origin.actor.testUserPermission(user, "OWNER")) {
+        throw new Error("Get 'Em! requires the envoy's token on the current scene.");
+    }
+    if (!target?.actor?.isEnemyOf(origin.actor) || target.document.parent !== origin.document.parent) {
+        throw new Error("Get 'Em! requires a targeted enemy on the current scene.");
+    }
+    if (!(origin.distanceTo(target) <= RANGE)) {
+        throw new Error("Get 'Em! requires a target within 60 feet of the envoy.");
+    }
+}
+
+function resolveUse(message, user) {
+    const action = getAction(message);
+    const plan = message.getFlag(MODULE_ID, "plan");
+    if (!action || message.author?.id !== user.id || typeof plan?.lead !== "boolean") {
+        throw new Error("Get 'Em! request could not be verified.");
+    }
+    if (!canvas.ready || canvas.scene?.id !== plan.sceneId) {
+        throw new Error("Open the scene where Get 'Em! was used and try again.");
+    }
+    const origin = canvas.tokens.get(plan.originId);
+    const target = canvas.tokens.get(plan.targetId);
+    validateTokens(action, origin, target, user);
+
+    const recipients = new Map([[origin.actor.uuid, origin.actor]]);
+    for (const ally of canvas.tokens.placeables) {
+        if (ally.actor?.isAllyOf(origin.actor) && ally.actor.allowedItemTypes.includes("effect") &&
+            origin.distanceTo(ally) <= RANGE) {
+            recipients.set(ally.actor.uuid, ally.actor);
+        }
+    }
+    return { action, origin, target, lead: plan.lead, recipients: [...recipients.values()] };
+}
+
+function apply(message, user) {
+    // Verify the caller even when there is already a request in flight.
+    const context = resolveUse(message, user);
+    if (message.getFlag(MODULE_ID, "applied")) return;
+    const pending = applying.get(message.id);
+    if (pending) return pending;
+    const operation = createCopies(message.id, context).finally(() => applying.delete(message.id));
+    applying.set(message.id, operation);
+    return operation;
+}
+
+async function createCopies(messageId, { action, origin, target, lead, recipients }) {
+    const template = await fromUuid(EFFECT_UUID);
+    if (template?.type !== "effect") throw new Error("SF2e's Get 'Em! effect could not be found.");
+    const source = template.toObject();
+    delete source._id;
+    source._stats = { compendiumSource: EFFECT_UUID };
+    (source.flags ??= {})[MODULE_ID] = { messageId };
+    source.system.context = {
+        origin: {
+            actor: origin.actor.uuid,
+            token: origin.document.uuid,
+            item: action.uuid,
+            rollOptions: action.getOriginData().rollOptions,
+        },
+        target: { actor: target.actor.uuid, token: target.document.uuid },
+        roll: null,
+    };
+    prepareRules(source.system.rules, messageId, target.document.uuid, lead);
+
+    const results = await Promise.allSettled(recipients.map(async (actor) => {
+        if (actor.itemTypes.effect.some((effect) => effect.getFlag(MODULE_ID, "messageId") === messageId)) return;
+        const [effect] = await actor.createEmbeddedDocuments("Item", [foundry.utils.deepClone(source)]);
+        if (!effect) throw new Error("The effect was not created.");
+    }));
+    const failed = results.filter((result) => result.status === "rejected");
+    if (failed.length) {
+        console.warn(MODULE_ID, failed);
+        throw new Error(`Get 'Em! could not be applied to ${failed.length} recipient(s). Use Apply Effect to retry.`);
+    }
+}
+
+function prepareRules(rules, messageId, targetUuid, lead) {
+    const mark = rules.find((rule) => rule.key === "TokenMark" && rule.slug === "get-em");
+    const choice = rules.find((rule) => rule.key === "ChoiceSet" && rule.rollOption === "get-em");
+    const selection = lead ? "lead-by-example" : "not-lead-by-example";
+    const selected = choice?.choices.find((entry) => entry.value === selection);
+    if (!mark || !choice || !selected) throw new Error("SF2e's Get 'Em! effect has an unsupported rule setup.");
+
+    // Keep simultaneous uses from sharing target marks, Lead by Example, or the initial Strike toggle.
+    const scope = `get-em-${messageId.toLowerCase()}`;
+    const options = new Map([
+        ["target:mark:get-em", `target:mark:${scope}`],
+        ["get-em:lead-by-example", `${scope}:lead-by-example`],
+        ["get-em:lead-by-example-strike", `${scope}:lead-by-example-strike`],
+    ]);
+    mark.uuid = targetUuid;
+    choice.selection = selection;
+    choice.choices = [{ label: selected.label, value: selection }];
+    choice.rollOption = scope;
+
+    for (const rule of rules) {
+        if (rule.slug === "get-em") rule.slug = scope;
+        if (rule.slug === "get-em-lead-by-example") rule.slug = `${scope}-lead-by-example`;
+        if (options.has(rule.option)) rule.option = options.get(rule.option);
+        if (rule.predicate) rule.predicate = rule.predicate.map((term) => options.get(term) ?? term);
+    }
+}
