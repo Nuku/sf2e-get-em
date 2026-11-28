@@ -30,3 +30,15 @@ The module starts from the **Use** button on the actor sheet, including the repl
 For **Lead by Example**, roll the envoy’s Strike normally, then turn off the effect’s initial Strike toggle to switch to the subsequent-Strike bonus.
 
 If a player lacks ownership of any recipient, an active GM must be viewing the same scene. If application fails, click **Apply Effect** on the chat card to retry. The card retains the target and choice after the prompt is answered.
+
+## Troubleshoot missing allies
+
+1. Enable **Debug logging** under **Configure Settings → Module Settings → SF2e Get ’Em!** on the initiating player's client. If a GM handles effect creation, enable it on their client too.
+2. Target an enemy and use **Get ’Em!** once.
+3. Open the developer console and run this command to copy the report.
+
+   ```js
+   copy(game.modules.get("sf2e-get-em").api.getDebugLog())
+   ```
+
+The report records the latest 100 events on that client, including action detection, each token's alliance and measured distance, and effect creation results. The console also shows individual entries prefixed with `[sf2e-get-em]`.

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3
+
+- Add opt-in debug logging for action detection, ally eligibility, GM handoff, and effect creation.
+
 ## 0.1.2
 
 - Start automation from Get ’Em!’s sheet button before SF2e or PF2e Toolbelt can apply an envoy-only effect.

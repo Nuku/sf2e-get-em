@@ -2,22 +2,56 @@ const MODULE_ID = "sf2e-get-em";
 const EFFECT_UUID = "Compendium.sf2e.feat-effects.Item.ey2zSEnprAGgvrij";
 const APPLY_QUERY = `${MODULE_ID}.apply`;
 const RANGE = 60;
+const DEBUG_LIMIT = 100;
+const debugLog = [];
 const usingActions = new Set();
 const choosing = new Set();
 const applying = new Map();
 
 Hooks.once("init", () => {
     if (game.system.id !== "sf2e") return;
+    game.settings.register(MODULE_ID, "debug", {
+        name: "Debug logging",
+        hint: "Record Get 'Em! activation, ally eligibility, and effect delivery in this client's console.",
+        scope: "client",
+        config: true,
+        type: Boolean,
+        default: false,
+    });
+    game.modules.get(MODULE_ID).api = {
+        getDebugLog: () => JSON.stringify({ ...runtimeInfo(), debugEnabled: isDebugEnabled(), events: debugLog }, null, 2),
+    };
+    Hooks.once("ready", () => debug("ready", runtimeInfo()));
+
     CONFIG.queries[APPLY_QUERY] = async ({ messageId }, { user }) => {
         const message = typeof messageId === "string" ? game.messages.get(messageId) : null;
+        debug("GM request received", { messageId, messageAvailable: !!message, senderAvailable: !!user });
         if (!game.user.isGM || !message || !user) throw new Error("Get 'Em! request could not be verified.");
         return apply(message, user);
     };
 
     Hooks.on("createChatMessage", (message, _options, userId) => {
-        if (userId === game.user.id && !message.getFlag(MODULE_ID, "actionUuid") && getAction(message)) {
-            void use(message);
-        }
+        if (userId !== game.user.id || !getAction(message)) return;
+        const fromSheet = !!message.getFlag(MODULE_ID, "actionUuid");
+        debug("Get 'Em! chat card created", { messageId: message.id, fromSheet });
+        if (!fromSheet) void use(message);
+    });
+
+    Hooks.on("createItem", (item) => {
+        if (!isDebugEnabled() || item.type !== "effect") return;
+        const messageId = item.getFlag(MODULE_ID, "messageId");
+        if (!messageId && item.sourceId !== EFFECT_UUID && item.slug !== "effect-get-em") return;
+        const mark = item.system.rules.find((rule) => rule.key === "TokenMark");
+        const choice = item.system.rules.find((rule) => rule.key === "ChoiceSet");
+        debug("Get 'Em! effect observed", {
+            messageId: messageId ?? null,
+            actorUuid: item.actor?.uuid,
+            origin: item.system.context?.origin?.actor,
+            target: mark?.uuid,
+            markIgnored: mark?.ignored ?? false,
+            selection: choice?.selection,
+            expired: item.isExpired,
+        });
     });
 
     // Capture the sheet's Use click before either SF2e or Toolbelt handles it.
@@ -47,6 +81,29 @@ Hooks.once("init", () => {
     });
 });
 
+function isDebugEnabled() {
+    return game.settings.get(MODULE_ID, "debug");
+}
+
+function runtimeInfo() {
+    const toolbelt = game.modules.get("pf2e-toolbelt");
+    return {
+        foundry: game.version,
+        sf2e: game.system.version,
+        module: game.modules.get(MODULE_ID).version,
+        toolbelt: toolbelt?.active ? toolbelt.version : null,
+        isGM: game.user.isGM,
+    };
+}
+
+function debug(event, details) {
+    if (!isDebugEnabled()) return;
+    const entry = { time: new Date().toISOString(), event, ...details };
+    debugLog.push(entry);
+    if (debugLog.length > DEBUG_LIMIT) debugLog.shift();
+    console.info(`[${MODULE_ID}]`, event, entry);
+}
+
 function getAction(message) {
     const uuid = message.getFlag(MODULE_ID, "actionUuid");
     const action = typeof uuid === "string"
@@ -61,13 +118,30 @@ function isGetEm(item) {
 
 function onUseClick(event) {
     const button = event.target?.closest?.("button[data-action=use-action], button.use-action");
-    const row = button?.closest("[data-item-id]");
-    if (!row) return;
+    const pressed = button ?? (isDebugEnabled() ? event.target?.closest?.("button, a[data-action]") : null);
+    const row = pressed?.closest("[data-item-id]");
+    if (!row) {
+        if (button) debug("Use button has no item row", { action: button.dataset.action });
+        return;
+    }
     const appId = row.closest("[data-appid]")?.dataset.appid;
     const item = row.dataset.uuid
         ? fromUuidSync(row.dataset.uuid)
         : ui.windows?.[appId]?.actor?.items.get(row.dataset.itemId);
-    if (!isGetEm(item) || !item.actor.isOwner) return;
+    const recognized = !!isGetEm(item);
+    if (button || recognized) {
+        debug("Sheet button inspected", {
+            useButton: !!button,
+            action: pressed.dataset.action,
+            rowHasUuid: !!row.dataset.uuid,
+            itemResolved: !!item,
+            slug: item?.slug,
+            selfEffect: item?.system.selfEffect?.uuid,
+            recognized,
+            actorOwned: item?.actor?.isOwner,
+        });
+    }
+    if (!button || !recognized || !item.actor.isOwner) return;
 
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -88,6 +162,7 @@ async function useFromSheet(item, event) {
         if (!message) throw new Error("Get 'Em! could not create its chat card.");
         await use(message);
     } catch (error) {
+        debug("Sheet use failed", { reason: error.message });
         ui.notifications.warn(error.message);
         console.warn(MODULE_ID, error);
     } finally {
@@ -96,6 +171,7 @@ async function useFromSheet(item, event) {
 }
 
 async function choosePlan(action, speakerToken) {
+    debug("Target check", { targets: game.user.targets.size, sceneId: canvas.scene?.id, actorUuid: action.actor.uuid });
     if (game.user.targets.size !== 1) {
         throw new Error("Get 'Em! requires exactly one targeted enemy.");
     }
@@ -121,6 +197,7 @@ async function choosePlan(action, speakerToken) {
         ],
         rejectClose: false,
     });
+    debug("Lead by Example prompt closed", { choice, originId: origin.id, targetId: target.id });
     if (choice !== "one" && choice !== "two") return null;
     return { sceneId: scene.id, originId: origin.id, targetId: target.id, lead: choice === "two" };
 }
@@ -139,19 +216,24 @@ async function use(message) {
         const context = resolveUse(message, game.user);
         let allyCount;
         if (context.recipients.every((actor) => actor.isOwner)) {
+            debug("Applying as initiating user", { messageId: message.id });
             allyCount = await apply(message, game.user);
         } else {
-            const gm = game.users.find((user) => user.active && user.isGM && user.viewedScene === plan.sceneId);
+            const activeGMs = game.users.filter((user) => user.active && user.isGM);
+            const gm = activeGMs.find((user) => user.viewedScene === plan.sceneId);
+            debug("GM handoff", { messageId: message.id, activeGMs: activeGMs.length, sameSceneGM: !!gm });
             if (!gm) throw new Error("Get 'Em! needs a GM viewing this scene to apply effects to allies you don't own.");
             allyCount = await gm.query(APPLY_QUERY, { messageId: message.id });
         }
         await message.setFlag(MODULE_ID, "applied", true);
+        debug("Application completed", { messageId: message.id, allyCount });
         if (allyCount === 0) {
             ui.notifications.info("Get 'Em! applied to the envoy. No allied tokens with a matching SF2e alliance were within 60 feet.");
         } else if (allyCount > 0) {
             ui.notifications.info(`Get 'Em! applied to the envoy and ${allyCount} ${allyCount === 1 ? "ally" : "allies"}.`);
         }
     } catch (error) {
+        debug("Application failed", { messageId: message.id, reason: error.message });
         ui.notifications.warn(error.message);
         console.warn(MODULE_ID, error);
     } finally {
@@ -186,12 +268,35 @@ function resolveUse(message, user) {
     validateTokens(action, origin, target, user);
 
     const recipients = new Map([[origin.actor.uuid, origin.actor]]);
-    for (const ally of canvas.tokens.placeables) {
-        if (ally.actor?.isAllyOf(origin.actor) && ally.actor.allowedItemTypes.includes("effect") &&
-            origin.distanceTo(ally) <= RANGE) {
-            recipients.set(ally.actor.uuid, ally.actor);
-        }
+    const audit = isDebugEnabled() ? [] : null;
+    for (const token of canvas.tokens.placeables) {
+        const actor = token.actor;
+        const allied = !!actor?.isAllyOf(origin.actor);
+        const acceptsEffects = !!actor?.allowedItemTypes.includes("effect");
+        const distance = allied || audit ? origin.distanceTo(token) : null;
+        const eligible = allied && acceptsEffects && distance <= RANGE;
+        if (eligible) recipients.set(actor.uuid, actor);
+        audit?.push({
+            tokenId: token.id,
+            actorUuid: actor?.uuid,
+            alliance: actor?.alliance,
+            distance: Number.isFinite(distance) ? distance : null,
+            allied,
+            acceptsEffects,
+            eligible,
+            ownedByInitiator: actor?.testUserPermission(user, "OWNER"),
+        });
     }
+    if (audit) debug("Ally scan", {
+        messageId: message.id,
+        sceneId: plan.sceneId,
+        sceneTokenCount: canvas.scene.tokens.size,
+        originId: origin.id,
+        originAlliance: origin.actor.alliance,
+        targetId: target.id,
+        allyCount: recipients.size - 1,
+        tokens: audit,
+    });
     return { action, origin, target, lead: plan.lead, recipients: [...recipients.values()] };
 }
 
@@ -226,10 +331,18 @@ async function createCopies(messageId, { action, origin, target, lead, recipient
     prepareRules(source.system.rules, messageId, target.document.uuid, lead);
 
     const results = await Promise.allSettled(recipients.map(async (actor) => {
-        if (actor.itemTypes.effect.some((effect) => effect.getFlag(MODULE_ID, "messageId") === messageId)) return;
+        if (actor.itemTypes.effect.some((effect) => effect.getFlag(MODULE_ID, "messageId") === messageId)) return "already applied";
         const [effect] = await actor.createEmbeddedDocuments("Item", [foundry.utils.deepClone(source)]);
         if (!effect) throw new Error("The effect was not created.");
+        return "created";
     }));
+    if (isDebugEnabled()) debug("Effect delivery results", {
+        messageId,
+        recipients: results.map((result, index) => ({
+            actorUuid: recipients[index].uuid,
+            result: result.status === "fulfilled" ? result.value : result.reason?.message ?? String(result.reason),
+        })),
+    });
     const failed = results.filter((result) => result.status === "rejected");
     if (failed.length) {
         console.warn(MODULE_ID, failed);
