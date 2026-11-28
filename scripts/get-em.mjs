@@ -17,14 +17,26 @@ Hooks.once("init", () => {
         if (userId === game.user.id && getAction(message)) void use(message);
     });
 
+    for (const hook of ["renderCharacterSheetPF2e", "renderNPCSheetPF2e"]) {
+        Hooks.on(hook, listenForToolbeltUse);
+    }
+
     Hooks.on("renderChatMessageHTML", (message, html) => {
         if (!getAction(message)) return;
-        const button = html.querySelector("button[data-action=applyEffect]");
-        if (!button) return;
+        let button = html.querySelector("button[data-action=applyEffect]");
         if (message.author?.id !== game.user.id || message.getFlag(MODULE_ID, "applied")) {
-            button.remove();
+            button?.remove();
             return;
         }
+        if (!button && message.getFlag(MODULE_ID, "toolbeltUse")) {
+            const content = html.querySelector(".message-content");
+            if (!content) return;
+            button = document.createElement("button");
+            button.type = "button";
+            button.textContent = game.i18n.localize("PF2E.Action.ApplyEffect");
+            content.append(button);
+        }
+        if (!button) return;
         button.addEventListener("click", (event) => {
             event.preventDefault();
             event.stopImmediatePropagation();
@@ -36,7 +48,41 @@ Hooks.once("init", () => {
 function getAction(message) {
     if (message.flags.sf2e?.context?.type !== "self-effect") return null;
     const item = message.item;
-    return item?.slug === "get-em" && item.system.selfEffect?.uuid === EFFECT_UUID ? item : null;
+    return isGetEm(item) ? item : null;
+}
+
+function isGetEm(item) {
+    return item?.slug === "get-em" && item.system.selfEffect?.uuid === EFFECT_UUID;
+}
+
+function listenForToolbeltUse(sheet, html) {
+    if (!game.modules.get("pf2e-toolbelt")?.active) return;
+    const root = html instanceof HTMLElement ? html : html[0];
+    // Toolbelt replaces the native button asynchronously. Delegate from the sheet so the
+    // listener catches the replacement and runs before its direct click handler.
+    root?.addEventListener("click", (event) => {
+        const button = event.target.closest?.("button.use-action");
+        const row = button?.closest(".action[data-item-id]");
+        const item = row && sheet.actor.items.get(row.dataset.itemId);
+        if (!isGetEm(item) || !item.actor.isOwner) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        void postToolbeltUse(item, event);
+    }, { capture: true });
+}
+
+async function postToolbeltUse(item, event) {
+    try {
+        const draft = await item.toMessage(event, { create: false, actualUse: true });
+        if (!draft) return;
+        const data = draft.toObject();
+        data.flags.sf2e.context = { type: "self-effect", item: item.id };
+        data.flags[MODULE_ID] = { toolbeltUse: true };
+        await draft.constructor.create(data, { renderSheet: false });
+    } catch (error) {
+        ui.notifications.warn(error.message);
+        console.warn(MODULE_ID, error);
+    }
 }
 
 async function use(message) {
@@ -53,7 +99,7 @@ async function use(message) {
             const scene = canvas.scene;
             const controlled = canvas.tokens?.controlled.find((token) => token.actor?.uuid === action.actor.uuid);
             const origin = controlled ?? message.token?.object ??
-                action.actor.getActiveTokens(true, false).find((token) => token.scene === scene)?.object;
+                action.actor.getActiveTokens(false, true).find((token) => token.parent === scene)?.object;
             validateTokens(action, origin, target, game.user);
 
             const choice = await foundry.applications.api.DialogV2.wait({
@@ -77,14 +123,18 @@ async function use(message) {
         }
 
         const context = resolveUse(message, game.user);
+        let allyCount;
         if (context.recipients.every((actor) => actor.isOwner)) {
-            await apply(message, game.user);
+            allyCount = await apply(message, game.user);
         } else {
             const gm = game.users.find((user) => user.active && user.isGM && user.viewedScene === plan.sceneId);
             if (!gm) throw new Error("Get 'Em! needs a GM viewing this scene to apply effects to allies you don't own.");
-            await gm.query(APPLY_QUERY, { messageId: message.id });
+            allyCount = await gm.query(APPLY_QUERY, { messageId: message.id });
         }
         await message.setFlag(MODULE_ID, "applied", true);
+        if (allyCount === 0) {
+            ui.notifications.info("Get 'Em! applied to the envoy. No allied tokens with a matching SF2e alliance were within 60 feet.");
+        }
     } catch (error) {
         ui.notifications.warn(error.message);
         console.warn(MODULE_ID, error);
@@ -169,6 +219,7 @@ async function createCopies(messageId, { action, origin, target, lead, recipient
         console.warn(MODULE_ID, failed);
         throw new Error(`Get 'Em! could not be applied to ${failed.length} recipient(s). Use Apply Effect to retry.`);
     }
+    return recipients.length - 1;
 }
 
 function prepareRules(rules, messageId, targetUuid, lead) {

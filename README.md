@@ -15,7 +15,7 @@ Requires Foundry VTT 14 and the Starfinder Second Edition system (SF2e) 1.7.1 or
 
 3. Launch your SF2e world and enable **SF2e Get ’Em!** under **Game Settings → Manage Modules**.
 
-For manual installation, download the named module ZIP from the [latest release](https://github.com/Nuku/sf2e-get-em/releases/latest) and extract it into Foundry’s `Data/modules` directory. The manifest should be at `Data/modules/sf2e-get-em/module.json`.
+For manual installation, download the named module ZIP from the [latest release](https://github.com/Nuku/sf2e-get-em/releases/latest). Create a `sf2e-get-em` folder under Foundry’s `Data/modules` directory and extract the ZIP contents into that folder. The manifest should be at `Data/modules/sf2e-get-em/module.json`.
 
 ## Use Get ’Em!
 
@@ -24,6 +24,8 @@ For manual installation, download the named module ZIP from the [latest release]
 3. Choose **Get ’Em! (1 action)** or **Lead by Example (2 actions)**. The choice applies to every copy of the effect.
 
 Foundry applies **Effect: Get ’Em!** to the envoy and allies with scene tokens within 60 feet of the envoy. Each copy marks the selected enemy and records the initiating envoy as its source. The SF2e effect uses that source for damage scaling and expires at the start of the envoy’s next turn. Set the actors’ alliances in SF2e so the module can identify allies and enemies.
+
+The action works with the standard SF2e **Use** button and the replacement **Use** button from PF2e Toolbelt.
 
 For **Lead by Example**, roll the envoy’s Strike normally, then turn off the effect’s initial Strike toggle to switch to the subsequent-Strike bonus.
 
